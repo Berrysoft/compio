@@ -26,7 +26,7 @@ use rustc_hash::FxHashMap as HashMap;
 use thiserror::Error;
 
 use crate::{
-    RecvStream, SendStream, Socket,
+    RecvStream, SendStream, SocketHandle,
     sync::{
         event::Event,
         mutex_blocking::{Mutex, MutexGuard},
@@ -38,6 +38,8 @@ use crate::{
 pub(crate) enum ConnectionEvent {
     Close(VarInt, Bytes),
     Proto(quinn_proto::ConnectionEvent),
+    /// Switch to the endpoint's new socket and probe the new local path.
+    Rebind,
 }
 
 #[derive(Debug)]
@@ -126,7 +128,7 @@ fn wake_all_streams(wakers: &mut HashMap<StreamId, Waker>) {
 pub(crate) struct ConnectionInner {
     state: Mutex<ConnectionState>,
     handle: ConnectionHandle,
-    socket: Socket,
+    socket: SocketHandle,
     events_tx: Sender<(ConnectionHandle, EndpointEvent)>,
     events_rx: Receiver<ConnectionEvent>,
 }
@@ -141,7 +143,7 @@ impl ConnectionInner {
     fn new(
         handle: ConnectionHandle,
         conn: quinn_proto::Connection,
-        socket: Socket,
+        socket: SocketHandle,
         events_tx: Sender<(ConnectionHandle, EndpointEvent)>,
         events_rx: Receiver<ConnectionEvent>,
     ) -> Self {
@@ -227,6 +229,7 @@ impl ConnectionInner {
                         match event {
                             ConnectionEvent::Close(error_code, reason) => state.close(error_code, reason),
                             ConnectionEvent::Proto(event) => state.conn.handle_event(event),
+                            ConnectionEvent::Rebind => state.conn.local_address_changed(),
                         }
                     }
                     state
@@ -241,15 +244,16 @@ impl ConnectionInner {
             };
 
             if let Some(mut buf) = send_buf.take() {
+                let socket = self.socket.current();
                 let mtu = state.conn.current_mtu() as usize;
                 if let Some(transmit) = state.conn.poll_transmit(
                     crate::now(),
                     // larger GSO batches than the max UDP payload over IPv4
                     // fail with `EMSGSIZE`
-                    self.socket.max_gso_segments().min(65507 / mtu).max(1),
+                    socket.max_gso_segments().min(65507 / mtu).max(1),
                     &mut buf,
                 ) {
-                    transmit_fut.set(async move { self.socket.send(buf, &transmit).await }.fuse())
+                    transmit_fut.set(async move { socket.send(buf, &transmit).await }.fuse())
                 } else {
                     send_buf = Some(buf);
                 }
@@ -422,7 +426,7 @@ impl Connecting {
     pub(crate) fn new(
         handle: ConnectionHandle,
         conn: quinn_proto::Connection,
-        socket: Socket,
+        socket: SocketHandle,
         events_tx: Sender<(ConnectionHandle, EndpointEvent)>,
         events_rx: Receiver<ConnectionEvent>,
     ) -> Self {

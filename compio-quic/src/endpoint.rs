@@ -8,7 +8,7 @@ use std::{
     ops::Deref,
     pin::pin,
     ptr,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     task::{Context, Poll, Waker},
 };
 
@@ -27,13 +27,14 @@ use quinn_proto::{
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::{
-    Connecting, ConnectionEvent, Incoming, RecvMeta, Socket,
-    sync::{mutex_blocking::Mutex, shared::Shared},
+    Connecting, ConnectionEvent, Incoming, RecvMeta, Socket, SocketHandle,
+    sync::{atomic::AtomicUsize, mutex_blocking::Mutex, shared::Shared},
 };
 
 #[derive(Debug)]
 struct EndpointState {
     endpoint: quinn_proto::Endpoint,
+    ipv6: bool,
     worker: Option<JoinHandle<()>>,
     connections: HashMap<ConnectionHandle, Sender<ConnectionEvent>>,
     close: Option<(VarInt, Bytes)>,
@@ -134,7 +135,7 @@ impl EndpointState {
         &mut self,
         handle: ConnectionHandle,
         conn: quinn_proto::Connection,
-        socket: Socket,
+        socket: SocketHandle,
         events_tx: Sender<(ConnectionHandle, EndpointEvent)>,
     ) -> Connecting {
         let (tx, rx) = unbounded();
@@ -160,8 +161,10 @@ type ChannelPair<T> = (Sender<T>, Receiver<T>);
 #[derive(Debug)]
 pub(crate) struct EndpointInner {
     state: Mutex<EndpointState>,
-    socket: Socket,
-    ipv6: bool,
+    socket: SocketHandle,
+    max_udp_payload_size: usize,
+    socket_generation: AtomicUsize,
+    socket_waker: AtomicWaker,
     events: ChannelPair<(ConnectionHandle, EndpointEvent)>,
     done: AtomicWaker,
 }
@@ -175,15 +178,19 @@ impl EndpointInner {
         let socket = Socket::new(socket)?;
         let ipv6 = socket.local_addr()?.is_ipv6();
         let allow_mtud = !socket.may_fragment();
+        let endpoint = quinn_proto::Endpoint::new(
+            Arc::new(config),
+            server_config.map(Arc::new),
+            allow_mtud,
+            None,
+        );
+        let max_udp_payload_size =
+            endpoint.config().get_max_udp_payload_size().min(64 * 1024) as usize;
 
         Ok(Self {
             state: Mutex::new(EndpointState {
-                endpoint: quinn_proto::Endpoint::new(
-                    Arc::new(config),
-                    server_config.map(Arc::new),
-                    allow_mtud,
-                    None,
-                ),
+                endpoint,
+                ipv6,
                 worker: None,
                 connections: HashMap::default(),
                 close: None,
@@ -192,8 +199,10 @@ impl EndpointInner {
                 incoming_wakers: VecDeque::new(),
                 stats: EndpointStats::default(),
             }),
-            socket,
-            ipv6,
+            socket: SocketHandle::new(socket),
+            max_udp_payload_size,
+            socket_generation: AtomicUsize::new(0),
+            socket_waker: AtomicWaker::new(),
             events: unbounded(),
             done: AtomicWaker::new(),
         })
@@ -211,10 +220,10 @@ impl EndpointInner {
         if state.worker.is_none() {
             return Err(ConnectError::EndpointStopping);
         }
-        if remote.is_ipv6() && !self.ipv6 {
+        if remote.is_ipv6() && !state.ipv6 {
             return Err(ConnectError::InvalidRemoteAddress(remote));
         }
-        let remote = if self.ipv6 {
+        let remote = if state.ipv6 {
             SocketAddr::V6(match remote {
                 SocketAddr::V4(addr) => {
                     SocketAddrV6::new(addr.ip().to_ipv6_mapped(), addr.port(), 0, 0)
@@ -234,7 +243,7 @@ impl EndpointInner {
     }
 
     fn respond(&self, buf: Vec<u8>, transmit: Transmit) {
-        let socket = self.socket.clone();
+        let socket = self.socket.current();
         // Name the task: the caller of this is compio rather than user code, so
         // its location alone does not say what the task is.
         let meta = SpawnMeta::capture().named("quic::respond");
@@ -299,22 +308,53 @@ impl EndpointInner {
         state.endpoint.ignore(incoming);
     }
 
+    fn rebind(&self, socket: UdpSocket) -> io::Result<()> {
+        let ipv6 = socket.local_addr()?.is_ipv6();
+        let mut state = self.state.lock();
+        if ipv6 != state.ipv6 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "new socket's address family does not match the endpoint",
+            ));
+        }
+
+        let socket = Socket::new(socket)?;
+        // The new socket is configured from scratch, recomputing its GRO/GSO
+        // capacities and `may_fragment`. `quinn_proto::Endpoint` takes
+        // `allow_mtud` only at construction and exposes no setter, so that
+        // initial value is kept.
+        let previous = self.socket.replace(socket);
+        state.ipv6 = ipv6;
+        drop(previous);
+
+        // Wake the receive loop so it abandons the pending recv on the old
+        // socket and arms one on the new socket.
+        self.socket_generation.fetch_add(1, Ordering::Release);
+        self.socket_waker.wake();
+
+        // Every live connection must also switch paths and probe the new path
+        // right away, rather than waiting for the next application write.
+        for connection in state.connections.values() {
+            let _ = connection.send(ConnectionEvent::Rebind);
+        }
+        Ok(())
+    }
+
+    fn recv_buffer_size(&self, socket: &Socket) -> usize {
+        self.max_udp_payload_size * socket.max_gro_segments()
+    }
+
     async fn run(&self) -> io::Result<()> {
         let respond_fn = |buf: Vec<u8>, transmit: Transmit| self.respond(buf, transmit);
 
-        let mut recv_fut = pin!(
-            self.socket
-                .recv(Vec::with_capacity(
-                    self.state
-                        .lock()
-                        .endpoint
-                        .config()
-                        .get_max_udp_payload_size()
-                        .min(64 * 1024) as usize
-                        * self.socket.max_gro_segments(),
-                ))
-                .fuse()
-        );
+        async fn recv_on(socket: Socket, buffer: Vec<u8>) -> BufResult<RecvMeta, Vec<u8>> {
+            socket.recv(buffer).await
+        }
+
+        let mut socket_generation = self.socket_generation.load(Ordering::Acquire);
+        let socket = self.socket.current();
+        let recv_buf = Vec::with_capacity(self.recv_buffer_size(&socket));
+        let mut recv_fut = pin!(recv_on(socket, recv_buf).fuse());
 
         let mut event_stream = self.events.1.stream().ready_chunks(100);
 
@@ -322,7 +362,10 @@ impl EndpointInner {
             // `select_biased!` polls the branches in this order, so the outcome
             // depends only on which sources are ready. Connection events come
             // first, so received datagrams see up-to-date connection state and
-            // a flood of datagrams cannot hold them back.
+            // a flood of datagrams cannot hold them back. A socket change is
+            // checked before the next receive, so a pending recv on the old
+            // socket is dropped as soon as the endpoint is rebound.
+            let polled_generation = socket_generation;
             let mut state = select_biased! {
                 events = event_stream.select_next_some() => {
                     let mut state = self.state.lock();
@@ -331,6 +374,15 @@ impl EndpointInner {
                     }
                     state
                 },
+                _ = poll_fn(move |cx| {
+                    self.socket_waker.register(cx.waker());
+                    if self.socket_generation.load(Ordering::Acquire) != polled_generation {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .fuse() => self.state.lock(),
                 BufResult(res, recv_buf) = recv_fut => {
                     let mut state = self.state.lock();
                     match res {
@@ -338,7 +390,15 @@ impl EndpointInner {
                         Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
                         Err(e) => break Err(e),
                     }
-                    recv_fut.set(self.socket.recv(recv_buf).fuse());
+                    let generation = self.socket_generation.load(Ordering::Acquire);
+                    let socket = self.socket.current();
+                    if generation == socket_generation {
+                        recv_fut.set(recv_on(socket, recv_buf).fuse());
+                    } else {
+                        socket_generation = generation;
+                        let buf = Vec::with_capacity(self.recv_buffer_size(&socket));
+                        recv_fut.set(recv_on(socket, buf).fuse());
+                    }
                     state
                 },
             };
@@ -349,6 +409,14 @@ impl EndpointInner {
             if !state.incoming.is_empty() {
                 let n = state.incoming.len().min(state.incoming_wakers.len());
                 state.incoming_wakers.drain(..n).for_each(Waker::wake);
+            }
+
+            let generation = self.socket_generation.load(Ordering::Acquire);
+            if generation != socket_generation {
+                socket_generation = generation;
+                let socket = self.socket.current();
+                let buf = Vec::with_capacity(self.recv_buffer_size(&socket));
+                recv_fut.set(recv_on(socket, buf).fuse());
             }
         }
     }
@@ -598,6 +666,21 @@ impl Endpoint {
             .lock()
             .endpoint
             .set_server_config(server_config.map(Arc::new))
+    }
+
+    /// Switches the endpoint, and every connection on it, to `socket`.
+    ///
+    /// Datagrams still in flight to the old address may be lost; QUIC
+    /// recovers them. Each connection's peer sees a new path from its next
+    /// packet on, and validates it (PATH_CHALLENGE/RESPONSE) per RFC 9000 §9.
+    ///
+    /// The replacement socket's address family must match the endpoint's
+    /// current socket. A mismatch returns an error of kind
+    /// [`io::ErrorKind::InvalidInput`] and leaves the endpoint on its old
+    /// socket. On success the old socket is closed once nothing uses it
+    /// anymore.
+    pub fn rebind(&self, socket: UdpSocket) -> io::Result<()> {
+        self.inner.rebind(socket)
     }
 
     /// Get the local `SocketAddr` the underlying socket is bound to.
